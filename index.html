@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Minecraft-like – prototype web</title>
+  <style>
+    html, body { height: 100%; margin: 0; background: #15171a; color: #e5e7eb; font-family: system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, "Apple Color Emoji", "Segoe UI Emoji"; }
+    #ui { position: fixed; top: 12px; left: 12px; background: rgba(20,22,25,.75); border: 1px solid rgba(255,255,255,.1); padding: 10px 12px; border-radius: 10px; backdrop-filter: blur(6px); }
+    #ui h1 { font-size: 16px; margin: 0 0 6px; letter-spacing: .3px; }
+    #ui p { margin: 6px 0; font-size: 13px; line-height: 1.35; color: #cbd5e1; }
+    #crosshair { position: fixed; left: 50%; top: 50%; width: 18px; height: 18px; transform: translate(-50%, -50%); pointer-events: none; }
+    #crosshair:before, #crosshair:after { content: ""; position: absolute; background: #e5e7eb; }
+    #crosshair:before { left: 8px; top: 0; width: 2px; height: 18px; }
+    #crosshair:after  { top: 8px; left: 0; width: 18px; height: 2px; }
+    #hotbar { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); display: flex; gap: 8px; }
+    .slot { width: 40px; height: 40px; border-radius: 8px; border: 1px solid rgba(255,255,255,.15); background: rgba(255,255,255,.05); display: grid; place-items: center; font-size: 12px; color: #94a3b8; }
+    .slot.active { outline: 2px solid #60a5fa; color: #e5e7eb; }
+    a.btn { color: #60a5fa; text-decoration: none; border-bottom: 1px dashed #60a5fa; }
+  </style>
+</head>
+<body>
+  <div id="ui">
+    <h1>Minecraft-like (prototype)</h1>
+    <p>• Clic gauche = ajouter un bloc • Clic droit = supprimer • Molette = changer de bloc • ZQSD/↑←↓→ = déplacer la caméra • Maintenir clic droit dans le vide = pivoter</p>
+    <p>Astuce: maintiens <strong>Shift</strong> pour se déplacer plus lentement, <strong>Espace</strong> / <strong>Ctrl</strong> pour monter/descendre.</p>
+  </div>
+  <div id="crosshair"></div>
+  <div id="hotbar"></div>
+
+  <script type="module">
+    // Import Three.js depuis un CDN
+    import * as THREE from 'https://unpkg.com/three@0.160.0/build/three.module.js';
+    import { OrbitControls } from 'https://unpkg.com/three@0.160.0/examples/jsm/controls/OrbitControls.js';
+
+    // ---- Scene de base
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x0f1113);
+
+    const camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.1, 1000);
+    camera.position.set(20, 18, 20);
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+    document.body.appendChild(renderer.domElement);
+
+    // Lumières
+    const hemi = new THREE.HemisphereLight(0xffffff, 0x445566, 0.85);
+    scene.add(hemi);
+    const dir = new THREE.DirectionalLight(0xffffff, 0.8);
+    dir.position.set(20, 40, 10);
+    dir.castShadow = true;
+    scene.add(dir);
+
+    // Contrôles (orbit avec déplacements WASD)
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+    controls.dampingFactor = 0.07;
+    controls.enablePan = false;
+
+    // Déplacements clavier (style fly)
+    const keys = new Set();
+    window.addEventListener('keydown', (e) => keys.add(e.key.toLowerCase()));
+    window.addEventListener('keyup',   (e) => keys.delete(e.key.toLowerCase()));
+
+    function moveCamera(delta) {
+      const speed = keys.has('shift') ? 5 : 12; // unités / sec
+      const step = speed * delta;
+      const forward = new THREE.Vector3();
+      camera.getWorldDirection(forward);
+      forward.y = 0; forward.normalize();
+      const right = new THREE.Vector3().crossVectors(forward, new THREE.Vector3(0,1,0)).negate();
+
+      if (keys.has('z') || keys.has('arrowup'))   camera.position.addScaledVector(forward, step);
+      if (keys.has('s') || keys.has('arrowdown')) camera.position.addScaledVector(forward, -step);
+      if (keys.has('q') || keys.has('arrowleft')) camera.position.addScaledVector(right, -step);
+      if (keys.has('d') || keys.has('arrowright'))camera.position.addScaledVector(right, step);
+      if (keys.has(' ')) camera.position.y += step; // monter
+      if (keys.has('control')) camera.position.y -= step; // descendre
+      controls.target.lerp(camera.position.clone().add(forward.multiplyScalar(2)), 0.08);
+    }
+
+    // ---- Voxel helpers
+    const BLOCK = 1; const AIR = 0;
+    const world = new Map(); // key: `${x},${y},${z}` -> Mesh
+
+    // Matériaux simples (herbe, terre, pierre, bois)
+    const materials = {
+      grass: new THREE.MeshStandardMaterial({ color: 0x5fb45f, roughness: 1 }),
+      dirt:  new THREE.MeshStandardMaterial({ color: 0x8b5a2b, roughness: 1 }),
+      stone: new THREE.MeshStandardMaterial({ color: 0x808080, roughness: 1 }),
+      wood:  new THREE.MeshStandardMaterial({ color: 0x9b7653, roughness: 1 }),
+    };
+
+    const blockTypes = [ 'grass','dirt','stone','wood' ];
+    let activeBlockIndex = 0;
+
+    // Hotbar UI
+    const hotbar = document.getElementById('hotbar');
+    function renderHotbar() {
+      hotbar.innerHTML = '';
+      blockTypes.forEach((t, i) => {
+        const el = document.createElement('div');
+        el.className = 'slot' + (i===activeBlockIndex ? ' active' : '');
+        el.textContent = t;
+        hotbar.appendChild(el);
+      });
+    }
+    renderHotbar();
+
+    window.addEventListener('wheel', (e) => {
+      if (e.deltaY > 0) activeBlockIndex = (activeBlockIndex + 1) % blockTypes.length;
+      else activeBlockIndex = (activeBlockIndex - 1 + blockTypes.length) % blockTypes.length;
+      renderHotbar();
+    }, { passive: true });
+
+    // Fabrique un cube 1x1x1 à la coordonnée entière (x,y,z)
+    const cubeGeo = new THREE.BoxGeometry(1,1,1);
+    function addBlock(x, y, z, type = blockTypes[activeBlockIndex]) {
+      const key = `${x},${y},${z}`;
+      if (world.has(key)) return; // déjà occupé
+      const mesh = new THREE.Mesh(cubeGeo, materials[type]);
+      mesh.position.set(x + 0.5, y + 0.5, z + 0.5);
+      mesh.castShadow = true; mesh.receiveShadow = true;
+      mesh.userData = { type };
+      scene.add(mesh);
+      world.set(key, mesh);
+    }
+
+    function removeBlock(x, y, z) {
+      const key = `${x},${y},${z}`;
+      const mesh = world.get(key);
+      if (!mesh) return;
+      scene.remove(mesh);
+      mesh.geometry.dispose();
+      world.delete(key);
+    }
+
+    // Génération d'un terrain plat + quelques bosses simples
+    const SIZE = 24; // largeur/profondeur
+    for (let x = 0; x < SIZE; x++) {
+      for (let z = 0; z < SIZE; z++) {
+        const height = 1 + Math.floor(1.5 * Math.sin(x*0.3) * Math.cos(z*0.25) + Math.random()*0.2);
+        for (let y = 0; y < height; y++) {
+          const type = y === height-1 ? 'grass' : (y > height-4 ? 'dirt' : 'stone');
+          addBlock(x, y, z, type);
+        }
+      }
+    }
+
+    // Grid d'aide (facultative)
+    const grid = new THREE.GridHelper(SIZE, SIZE, 0x334155, 0x1f2937);
+    grid.position.set(SIZE/2, 0, SIZE/2);
+    scene.add(grid);
+
+    // Raycaster pour viser les blocs
+    const raycaster = new THREE.Raycaster();
+    const mouse = new THREE.Vector2();
+
+    function getIntersect() {
+      raycaster.setFromCamera(mouse, camera);
+      const candidates = Array.from(world.values());
+      const hits = raycaster.intersectObjects(candidates, false);
+      return hits[0] || null;
+    }
+
+    window.addEventListener('mousemove', (e) => {
+      mouse.x = (e.clientX / window.innerWidth) * 2 - 1;
+      mouse.y = -(e.clientY / window.innerHeight) * 2 + 1;
+    });
+
+    // Clic gauche: ajouter un bloc adjacent à la face visée
+    window.addEventListener('pointerdown', (e) => {
+      // Si l'utilisateur maintient clic droit dans le vide, laisser OrbitControls pivoter
+      if (e.button === 2) {
+        const hit = getIntersect();
+        if (hit) {
+          e.preventDefault();
+          const p = hit.object.position.clone().subScalar(0.5);
+          removeBlock(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z));
+        }
+        return;
+      }
+
+      if (e.button === 0) {
+        const hit = getIntersect();
+        if (hit) {
+          const n = hit.face.normal.clone();
+          const target = hit.object.position.clone().add(n).subScalar(0.5);
+          addBlock(Math.floor(target.x), Math.floor(target.y), Math.floor(target.z));
+        }
+      }
+    });
+
+    // Empêcher le menu contextuel (optionnel)
+    window.addEventListener('contextmenu', (e) => e.preventDefault());
+
+    // Resize
+    window.addEventListener('resize', () => {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+
+    // Boucle
+    let last = performance.now();
+    function tick(now) {
+      const dt = Math.min(0.033, (now - last) / 1000);
+      last = now;
+      moveCamera(dt);
+      controls.update();
+      renderer.render(scene, camera);
+      requestAnimationFrame(tick);
+    }
+    requestAnimationFrame(tick);
+
+    // --- Helpers pour exporter/importer une mini carte (JSON)
+    function exportWorld() {
+      const blocks = [];
+      for (const [key, mesh] of world) {
+        const [x, y, z] = key.split(',').map(Number);
+        blocks.push({ x, y, z, type: mesh.userData.type });
+      }
+      return JSON.stringify(blocks);
+    }
+
+    function importWorld(json) {
+      for (const [key, mesh] of world) {
+        scene.remove(mesh);
+      }
+      world.clear();
+      const blocks = JSON.parse(json);
+      for (const b of blocks) addBlock(b.x, b.y, b.z, b.type);
+    }
+
+    // Expose pour débogage (dans la console)
+    window.voxel = { addBlock, removeBlock, exportWorld, importWorld, world };
+  </script>
+</body>
+</html>
